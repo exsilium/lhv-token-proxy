@@ -1,5 +1,9 @@
 FROM denoland/deno:alpine-2.9.3
 
+# Link the published GHCR package back to its source repo and describe it.
+LABEL org.opencontainers.image.source="https://github.com/exsilium/lhv-token-proxy" \
+      org.opencontainers.image.description="Multi-account LHV token-refresh proxy for Odysseus"
+
 WORKDIR /app
 
 # Cache deps first for faster rebuilds. handler.ts is imported by main.ts, so it must be

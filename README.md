@@ -63,6 +63,7 @@ lhv-token-proxy/
 ├─ .gitignore
 ├─ .dockerignore
 ├─ .github/workflows/ci.yml  # CI: fmt + lint + type-check + tests
+├─ .github/workflows/publish.yml  # builds + pushes the public GHCR image
 └─ README.md
 ```
 
@@ -121,22 +122,91 @@ The standalone `compose.yaml` publishes `127.0.0.1:8080` for local `curl` testin
 
 ### Inside the Odysseus stack (production)
 
-Paste the service into your existing Odysseus `docker-compose.yml` under `services:` and **drop the
-`ports:` block** — Odysseus reaches the proxy by service name over the internal network:
+The proxy is published as a **public container image** on the GitHub Container Registry, so you do
+**not** need to clone this repository into your Odysseus tree. Pulling a prebuilt image keeps the
+Odysseus repository clean — nothing new shows up in its `git status`:
+
+```bash
+docker pull ghcr.io/exsilium/lhv-token-proxy:latest
+```
+
+> Pin a specific version tag (e.g. `ghcr.io/exsilium/lhv-token-proxy:v1.0.0`) instead of `latest`
+> for reproducible deploys. Images are multi-arch (`linux/amd64` + `linux/arm64`).
+
+#### 1. Add the service to Odysseus `docker-compose.yml`
+
+Add this block to your existing Odysseus `docker-compose.yml` under `services:` and **drop any
+`ports:` block** — Odysseus reaches the proxy by service name over the internal network, so nothing
+needs to be published to the host:
 
 ```yaml
 lhv-token-proxy:
-  build: ./lhv-token-proxy
-  env_file: ./lhv-token-proxy/.env
+  image: ghcr.io/exsilium/lhv-token-proxy:latest
+  environment:
+    - ACCOUNTS_PATH=/config/accounts.json
+    # Optional overrides (see .env.example for all of them):
+    # - NTFY_URL=https://ntfy.sh/your-topic
+    # - KEEPALIVE_INTERVAL_SEC=432000
   volumes:
-    - ./lhv-token-proxy/config:/config
+    # Host dir OUTSIDE the Odysseus repo tree → keeps Odysseus git status clean.
+    - ../lhv-token-proxy-config:/config
   restart: unless-stopped
   networks:
-    - default
+    - default # same network Odysseus containers share
 ```
 
 The Odysseus app container then reaches it at `http://lhv-token-proxy:8080`. The proxy must be on
-the **same Docker network** as the container that runs `api_call`.
+the **same Docker network** as the container that runs `api_call`; if your stack uses a named
+network, add the proxy to that network instead of `default`.
+
+Because the published image already bakes in sensible defaults (auth/API hosts, `client_id`, port),
+the only thing you must supply is the account config below. There is no `.env` file to manage on the
+Odysseus side — pass any overrides inline via `environment:`.
+
+#### 2. Place `accounts.json` so it does NOT touch the Odysseus repo
+
+`accounts.json` holds your live, rotating refresh tokens and must be **writable** by the proxy. Keep
+it **outside** the Odysseus repository so it never appears as an untracked/modified file there. The
+compose block above bind-mounts `../lhv-token-proxy-config`, a directory **beside** the Odysseus
+repo (compose bind paths are relative to the compose file's directory, so `../` lands one level up,
+outside the tree). Create and seed it once:
+
+```bash
+# Run from the Odysseus repo root (where docker-compose.yml lives):
+mkdir -p ../lhv-token-proxy-config
+cat > ../lhv-token-proxy-config/accounts.json <<'JSON'
+{
+  "REPLACE_WITH_A_STRONG_KEY": {
+    "refresh_token": "PASTE_REFRESH_TOKEN_HERE",
+    "label": "Account A"
+  }
+}
+JSON
+chmod 600 ../lhv-token-proxy-config/accounts.json
+```
+
+The top-level keys are the proxy keys **you invent** (generate strong ones, e.g.
+`openssl rand -hex 24`) and paste into each Odysseus integration. The proxy overwrites each
+`refresh_token` in place as LHV rotates it — that's expected, which is why the mount is writable.
+
+**Two alternative placements** if a sibling directory doesn't suit your host:
+
+- **Named Docker volume** — fully outside any repo, managed by Docker. Swap the `volumes:` entry for
+  `lhv-token-proxy-config:/config` and declare it under a top-level `volumes:` key. Editing tokens
+  later means `docker cp` or `docker exec` rather than a plain text edit, so this is best when the
+  chain rarely breaks.
+- **Absolute host path** — e.g. `/srv/lhv-token-proxy/config:/config` or
+  `${HOME}/lhv-token-proxy/config:/config`. Clean and easy to edit, but the path is
+  machine-specific.
+
+> Avoid putting the config **inside** the Odysseus repo. If you must, add its path to the Odysseus
+> `.gitignore` — but that edits a tracked file, which the placements above avoid.
+
+#### Alternative: build from source
+
+If you prefer to build locally instead of pulling the image, clone this repo next to your Odysseus
+stack and swap `image:` for a build context — see the standalone `compose.yaml` for the `build:` /
+`env_file:` form.
 
 ## Wiring the Odysseus integrations
 
@@ -203,6 +273,13 @@ The whole request/branching logic lives in `handler.ts` as pure-ish functions wi
 `now()`, `persist()` and `alert()`, so tests use fakes and need no network, clock, or files. CI
 (`.github/workflows/ci.yml`) runs fmt, lint, type-check, tests, and a Docker build sanity check on
 every push/PR — with zero secrets and zero network access.
+
+### Published image
+
+`.github/workflows/publish.yml` builds a multi-arch (`amd64` + `arm64`) image and pushes it to
+`ghcr.io/exsilium/lhv-token-proxy` on every push to `master` (tagged `latest`) and on `v*` git tags
+(tagged with the matching semver). This is the public image the Odysseus stack pulls — see
+[Inside the Odysseus stack](#inside-the-odysseus-stack-production).
 
 ## Security notes
 
