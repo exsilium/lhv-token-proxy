@@ -1,6 +1,6 @@
 {
   "tasks": {
-    "dev": "deno run --allow-net --allow-env --allow-read --allow-write main.ts",
+    "dev": "ACCOUNTS_PATH=./config/accounts.json deno run --allow-net --allow-env --allow-read --allow-write main.ts",
     "test": "deno test",
     "check": "deno fmt --check && deno lint && deno check main.ts handler.ts && deno test"
   },

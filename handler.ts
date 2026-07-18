@@ -3,6 +3,7 @@ export type Ctx = {
   label: string;
   accessToken?: string;
   accessExp?: number;
+  lastRefreshAt?: number; // when the RT was last rotated (drives proactive keep-alive)
   refreshing?: Promise<void>; // in-flight de-dupe guard (see ensureToken)
 };
 
@@ -60,6 +61,7 @@ export async function refresh(key: string, ctx: Ctx, d: Deps): Promise<void> {
   const j = await res.json();
   ctx.accessToken = j.access_token;
   ctx.accessExp = d.now() + ((j.expires_in ?? 899) * 1000);
+  ctx.lastRefreshAt = d.now(); // record the rotation time for the keep-alive sweep
 
   // LHV ROTATES the refresh token — persist the new one or the next refresh fails.
   if (j.refresh_token && j.refresh_token !== ctx.refresh_token) {
@@ -75,14 +77,50 @@ export async function refresh(key: string, ctx: Ctx, d: Deps): Promise<void> {
   }
 }
 
-// --- ensure a valid token, de-duping concurrent refreshes -------------------
-export function ensureToken(key: string, ctx: Ctx, d: Deps): Promise<void> {
-  if (tokenValid(ctx, d.now())) return Promise.resolve();
+// --- de-dupe concurrent refreshes for a single context ----------------------
+function refreshOnce(key: string, ctx: Ctx, d: Deps): Promise<void> {
   if (ctx.refreshing) return ctx.refreshing; // a refresh is already running
   ctx.refreshing = refresh(key, ctx, d).finally(() => {
     ctx.refreshing = undefined;
   });
   return ctx.refreshing;
+}
+
+// --- ensure a valid token, de-duping concurrent refreshes -------------------
+export function ensureToken(key: string, ctx: Ctx, d: Deps): Promise<void> {
+  if (tokenValid(ctx, d.now())) return Promise.resolve();
+  return refreshOnce(key, ctx, d);
+}
+
+// --- proactive keep-alive: refresh contexts that have gone idle -------------
+// LHV expires an *unused* refresh token after a fixed window (~30 days). A proxy
+// with little or no traffic could let that window lapse and break the RT chain.
+// Run from a timer (main.ts), this force-refreshes any context whose RT has not
+// been rotated within `maxIdleMs`, keeping the chain alive without traffic and
+// surfacing an already-broken chain promptly via the alert hook. Errors are
+// isolated per context so one broken account can't stop the others' keep-alive.
+export async function keepAliveSweep(
+  contexts: Map<string, Ctx>,
+  d: Deps,
+  maxIdleMs: number,
+): Promise<void> {
+  const now = d.now();
+  const due = [...contexts.entries()].filter(
+    ([, ctx]) => now - (ctx.lastRefreshAt ?? 0) >= maxIdleMs,
+  );
+  await Promise.allSettled(due.map(async ([key, ctx]) => {
+    try {
+      await refreshOnce(key, ctx, d);
+    } catch (e) {
+      const msg = String(e);
+      console.error(`[${ctx.label}] keep-alive refresh failed: ${msg}`);
+      if (msg.includes("invalid_grant")) {
+        d.alert?.(
+          `Refresh token expired for ${ctx.label}. Browser re-login + update accounts.json.`,
+        );
+      }
+    }
+  }));
 }
 
 // --- the whole request handler, as a pure-ish function ----------------------
