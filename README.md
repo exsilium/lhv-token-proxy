@@ -92,14 +92,15 @@ that's expected.
 cp .env.example .env
 ```
 
-| Variable        | Default                            | Purpose                                                         |
-| --------------- | ---------------------------------- | --------------------------------------------------------------- |
-| `PORT`          | `8080`                             | Port the proxy listens on.                                      |
-| `LHV_AUTH_URL`  | `https://auth.lhv.ai/oauth2/token` | OAuth token endpoint.                                           |
-| `LHV_API_BASE`  | `https://api.lhv.ai`               | Upstream data host.                                             |
-| `LHV_CLIENT_ID` | `api-access`                       | Required `client_id` on the token call.                         |
-| `ACCOUNTS_PATH` | `/config/accounts.json`            | Path to the accounts config.                                    |
-| `NTFY_URL`      | _(empty)_                          | Optional [ntfy](https://ntfy.sh) topic URL for re-login alerts. |
+| Variable                 | Default                            | Purpose                                                                                       |
+| ------------------------ | ---------------------------------- | --------------------------------------------------------------------------------------------- |
+| `PORT`                   | `8080`                             | Port the proxy listens on.                                                                    |
+| `LHV_AUTH_URL`           | `https://auth.lhv.ai/oauth2/token` | OAuth token endpoint.                                                                         |
+| `LHV_API_BASE`           | `https://api.lhv.ai`               | Upstream data host.                                                                           |
+| `LHV_CLIENT_ID`          | `api-access`                       | Required `client_id` on the token call.                                                       |
+| `ACCOUNTS_PATH`          | `/config/accounts.json`            | Path to the accounts config.                                                                  |
+| `NTFY_URL`               | _(empty)_                          | Optional [ntfy](https://ntfy.sh) topic URL for re-login alerts.                               |
+| `KEEPALIVE_INTERVAL_SEC` | `432000` (5 days)                  | Proactively refresh a context idle this long so its refresh token never lapses. `0` disables. |
 
 ## Running
 
@@ -165,6 +166,17 @@ GET http://lhv-token-proxy:8080/api/v1/accounts/{iban}/transactions?dateFrom=...
 Because LHV rotates the refresh token on every refresh, the proxy persists each new RT back to
 `accounts.json`. As long as the proxy refreshes at least once within a refresh token's lifetime, the
 chain continues on its own — no routine manual step.
+
+### Proactive keep-alive
+
+LHV expires an **unused** refresh token after a fixed window (~30 days). A proxy that sees little or
+no traffic could let that window lapse and break the chain. To prevent this, the proxy runs a
+background keep-alive that refreshes any context which has been **idle longer than
+`KEEPALIVE_INTERVAL_SEC`** (default 5 days) — rotating and persisting its refresh token so the chain
+stays alive with zero inbound requests. Live traffic counts as activity, so a busy account is never
+refreshed redundantly. The sweep also surfaces an already-broken chain promptly (it fires the
+`invalid_grant` alert without waiting for the next real query). Set `KEEPALIVE_INTERVAL_SEC=0` to
+disable it and fall back to purely on-demand refreshing.
 
 A browser re-login becomes necessary only when the chain breaks (proxy down longer than an RT's
 lifetime, an absolute session cap, or an otherwise invalidated RT). The proxy then returns

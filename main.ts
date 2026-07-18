@@ -1,4 +1,4 @@
-import { type Ctx, type Deps, handle, parseAccounts } from "./handler.ts";
+import { type Ctx, type Deps, handle, keepAliveSweep, parseAccounts } from "./handler.ts";
 
 // ---- static config (env-overridable) ---------------------------------------
 const AUTH_URL = Deno.env.get("LHV_AUTH_URL") ?? "https://auth.lhv.ai/oauth2/token";
@@ -7,6 +7,9 @@ const CLIENT_ID = Deno.env.get("LHV_CLIENT_ID") ?? "api-access";
 const PORT = Number(Deno.env.get("PORT") ?? "8080");
 const ACCOUNTS_PATH = Deno.env.get("ACCOUNTS_PATH") ?? "/config/accounts.json";
 const NTFY_URL = Deno.env.get("NTFY_URL");
+// Proactively refresh an idle context this often so its rotating refresh token
+// never lapses (LHV expires an unused RT after ~30 days). 0 disables. Default 5 days.
+const KEEPALIVE_SEC = Number(Deno.env.get("KEEPALIVE_INTERVAL_SEC") ?? String(5 * 24 * 60 * 60));
 
 // ---- account-context config -------------------------------------------------
 // accounts.json shape:
@@ -70,4 +73,27 @@ const deps: Deps = {
 };
 
 console.log(`lhv-token-proxy listening on :${PORT}`);
+
+// ---- proactive keep-alive (see README: refresh-token chain) ----------------
+// Refresh each idle context on a long timer so the rotating RT chain never
+// lapses even with zero inbound traffic. Live traffic updates each context's
+// lastRefreshAt, so the sweep only refreshes accounts that have actually gone
+// idle. The check cadence is capped at 24h — cheap, and it keeps the interval
+// under setInterval's ~24.8-day maximum. Set KEEPALIVE_INTERVAL_SEC=0 to disable.
+if (KEEPALIVE_SEC > 0) {
+  const maxIdleMs = KEEPALIVE_SEC * 1000;
+  const checkMs = Math.min(maxIdleMs, 24 * 60 * 60 * 1000);
+  setInterval(() => {
+    keepAliveSweep(contexts, deps, maxIdleMs).catch((e) =>
+      console.error(`keep-alive sweep error: ${e}`)
+    );
+  }, checkMs);
+  console.log(
+    `proactive keep-alive: refresh contexts idle > ${KEEPALIVE_SEC}s ` +
+      `(checked every ${Math.round(checkMs / 1000)}s)`,
+  );
+} else {
+  console.log("proactive keep-alive disabled (KEEPALIVE_INTERVAL_SEC=0)");
+}
+
 Deno.serve({ port: PORT, hostname: "0.0.0.0" }, (req) => handle(req, contexts, deps));

@@ -4,6 +4,7 @@ import {
   type Deps,
   ensureToken,
   handle,
+  keepAliveSweep,
   parseAccounts,
   refresh,
   resolveKey,
@@ -148,6 +149,13 @@ Deno.test("refresh throws on 400 (the invalid_grant / re-login path)", async () 
   await assertRejects(() => refresh("k", ctx, deps(fn)), Error, "[Business] refresh failed 400");
 });
 
+Deno.test("refresh records lastRefreshAt from the injected clock", async () => {
+  const { fn } = fakeFetch([tokenResponse("AT", 899, "RT-new")]);
+  const ctx: Ctx = { refresh_token: "RT", label: "P" };
+  await refresh("k", ctx, deps(fn));
+  assertEquals(ctx.lastRefreshAt, FIXED_NOW);
+});
+
 // ---- ensureToken de-dupe ---------------------------------------------------
 Deno.test("ensureToken de-dupes concurrent refreshes into one auth call", async () => {
   const { fn, calls } = fakeFetch([tokenResponse("AT", 899, "RT-new")]); // ONE auth response only
@@ -159,6 +167,67 @@ Deno.test("ensureToken de-dupes concurrent refreshes into one auth call", async 
     ensureToken("k", ctx, d),
   ]);
   assertEquals(calls.length, 1); // three callers, single refresh
+});
+
+// ---- keepAliveSweep --------------------------------------------------------
+const DAY = 86_400_000;
+
+Deno.test("keepAliveSweep refreshes a context idle beyond the threshold", async () => {
+  const { fn, calls } = fakeFetch([tokenResponse("AT", 899, "RT-new")]);
+  const { fn: pfn, saved } = fakePersist();
+  const contexts = new Map<string, Ctx>([
+    ["k", {
+      refresh_token: "RT",
+      label: "P",
+      accessToken: "old",
+      lastRefreshAt: FIXED_NOW - 6 * DAY,
+    }],
+  ]);
+  await keepAliveSweep(contexts, deps(fn, FIXED_NOW, pfn), 5 * DAY);
+  assertEquals(calls.length, 1);
+  assertEquals(calls[0].url, "https://auth.test/oauth2/token");
+  assertEquals(contexts.get("k")!.accessToken, "AT");
+  assertEquals(contexts.get("k")!.lastRefreshAt, FIXED_NOW); // clock advanced
+  assertEquals(saved, [{ key: "k", rt: "RT-new" }]); // rotated RT persisted
+});
+
+Deno.test("keepAliveSweep treats a never-refreshed context as due", async () => {
+  const { fn, calls } = fakeFetch([tokenResponse("AT", 899, "RT-new")]);
+  const contexts = new Map<string, Ctx>([["k", { refresh_token: "RT", label: "P" }]]); // no lastRefreshAt
+  await keepAliveSweep(contexts, deps(fn), 5 * DAY);
+  assertEquals(calls.length, 1);
+});
+
+Deno.test("keepAliveSweep skips a recently refreshed context", async () => {
+  const { fn, calls } = fakeFetch([]); // no responses => must not refresh
+  const contexts = new Map<string, Ctx>([
+    ["k", { refresh_token: "RT", label: "P", lastRefreshAt: FIXED_NOW - 1 * DAY }],
+  ]);
+  await keepAliveSweep(contexts, deps(fn), 5 * DAY); // 1 day idle < 5 day threshold
+  assertEquals(calls.length, 0);
+});
+
+Deno.test("keepAliveSweep alerts on invalid_grant without throwing", async () => {
+  const bad = new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400 });
+  const { fn } = fakeFetch([bad]);
+  const alerts: string[] = [];
+  const d: Deps = { ...deps(fn), alert: (m: string) => alerts.push(m) };
+  const contexts = new Map<string, Ctx>([["k", { refresh_token: "RTbad", label: "Business" }]]);
+  await keepAliveSweep(contexts, d, 5 * DAY); // must not throw
+  assertEquals(alerts.length, 1);
+  assert(alerts[0].includes("Business"));
+});
+
+Deno.test("keepAliveSweep refreshes only the due contexts", async () => {
+  const { fn, calls } = fakeFetch([tokenResponse("ATa", 899, "RTa")]); // only A should refresh
+  const contexts = new Map<string, Ctx>([
+    ["kA", { refresh_token: "rA", label: "A", lastRefreshAt: FIXED_NOW - 6 * DAY }], // idle => due
+    ["kB", { refresh_token: "rB", label: "B", lastRefreshAt: FIXED_NOW - 1 * DAY }], // fresh => skip
+  ]);
+  await keepAliveSweep(contexts, deps(fn), 5 * DAY);
+  assertEquals(calls.length, 1);
+  assertEquals(contexts.get("kA")!.accessToken, "ATa");
+  assertEquals(contexts.get("kB")!.accessToken, undefined); // untouched
 });
 
 // ---- handle: health --------------------------------------------------------
