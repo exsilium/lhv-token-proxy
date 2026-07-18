@@ -3,8 +3,8 @@ FROM denoland/deno:alpine-2.9.3
 WORKDIR /app
 
 # Cache deps first for faster rebuilds. handler.ts is imported by main.ts, so it must be
-# present before `deno cache`; deno.json provides the import map.
-COPY deno.json main.ts handler.ts ./
+# present before `deno cache`; deno.json + deno.lock provide the import map and pinned versions.
+COPY deno.json deno.lock main.ts handler.ts ./
 RUN deno cache main.ts
 
 # accounts.json is NOT baked into the image — it is mounted at runtime under /config.
