@@ -93,15 +93,16 @@ that's expected.
 cp .env.example .env
 ```
 
-| Variable                 | Default                            | Purpose                                                                                       |
-| ------------------------ | ---------------------------------- | --------------------------------------------------------------------------------------------- |
-| `PORT`                   | `8080`                             | Port the proxy listens on.                                                                    |
-| `LHV_AUTH_URL`           | `https://auth.lhv.ai/oauth2/token` | OAuth token endpoint.                                                                         |
-| `LHV_API_BASE`           | `https://api.lhv.ai`               | Upstream data host.                                                                           |
-| `LHV_CLIENT_ID`          | `api-access`                       | Required `client_id` on the token call.                                                       |
-| `ACCOUNTS_PATH`          | `/config/accounts.json`            | Path to the accounts config.                                                                  |
-| `NTFY_URL`               | _(empty)_                          | Optional [ntfy](https://ntfy.sh) topic URL for re-login alerts.                               |
-| `KEEPALIVE_INTERVAL_SEC` | `432000` (5 days)                  | Proactively refresh a context idle this long so its refresh token never lapses. `0` disables. |
+| Variable                 | Default                            | Purpose                                                                                                                                 |
+| ------------------------ | ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `PORT`                   | `8080`                             | Port the proxy listens on.                                                                                                              |
+| `LHV_AUTH_URL`           | `https://auth.lhv.ai/oauth2/token` | OAuth token endpoint.                                                                                                                   |
+| `LHV_API_BASE`           | `https://api.lhv.ai`               | Upstream data host.                                                                                                                     |
+| `LHV_CLIENT_ID`          | `api-access`                       | Required `client_id` on the token call.                                                                                                 |
+| `ACCOUNTS_PATH`          | `/config/accounts.json`            | Path to the accounts config.                                                                                                            |
+| `NTFY_URL`               | _(empty)_                          | Optional [ntfy](https://ntfy.sh) topic URL for re-login alerts.                                                                         |
+| `KEEPALIVE_INTERVAL_SEC` | `432000` (5 days)                  | Proactively refresh a context idle this long so its refresh token never lapses. `0` disables.                                           |
+| `DEBUG`                  | _(empty)_                          | Set to `1` (or `LOG_LEVEL=debug`) to log one structured line per request/response/token event to the container console. Off by default. |
 
 ## Running
 
@@ -230,6 +231,55 @@ GET http://lhv-token-proxy:8080/api/v1/accounts/{iban}/transactions?dateFrom=...
 
 - `GET /health` — unauthenticated; reports context labels and token freshness (no tokens, no keys).
 - Everything else — authenticated by proxy key, forwarded to `api.lhv.ai` with a fresh bearer.
+
+## Debugging
+
+By default the proxy is quiet: it only logs startup, account loads, and errors. When something looks
+wrong (e.g. a client reports a truncated or empty body), enable structured request logging:
+
+```yaml
+environment:
+  - DEBUG=1
+```
+
+Or locally: `DEBUG=1 deno task dev`. With it on, every request emits compact, greppable lines to the
+container console (`docker logs -f lhv-token-proxy`):
+
+```
+2026-07-18T13:26:00.000Z [debug] request method=GET path=/api/v1/accounts/EE.../statement query=?dateFrom=2026-07-01&dateTo=2026-07-15 label=Personal
+2026-07-18T13:26:00.412Z [debug] response label=Personal path=/api/v1/accounts/EE.../statement status=200 contentType=application/json upstreamContentLength=48213 bytes=48213 durationMs=412
+2026-07-18T13:26:00.000Z [debug] token_refreshed label=Personal expiresInSec=899 rotated=true
+```
+
+The lines never contain proxy keys, refresh tokens, or access tokens — only non-secret metadata
+(labels, paths, status, sizes, timings). The `bytes` field is the **exact size of the body the proxy
+returns**, measured after buffering the full upstream response.
+
+### "The response is truncated" — is it the proxy?
+
+**Almost certainly not.** The proxy is a pure passthrough: it forwards the upstream body
+**unchanged** and does **no** pagination, filtering, or size-capping of its own. It has no
+`_truncated` flag and no response-size limit anywhere in its code. If a client (e.g. an Odysseus
+tool/integration) reports a truncated body or invents a `_truncated: true` marker, that limit is
+being applied **on the caller side**, not here.
+
+To confirm, turn on `DEBUG=1` and compare the `bytes=` value the proxy logs against what the caller
+received:
+
+- If the proxy logged the full `bytes` (e.g. `bytes=48213`) but the caller only saw the header/first
+  lines, the truncation is in the caller's tool layer — raise its response-size limit, request a
+  narrower date range, or use server-side paging (`page`/`size`) on the LHV endpoint.
+- If the proxy's `bytes` itself is small, the upstream (`api.lhv.ai`) returned a short body — check
+  the endpoint, the required `dateFrom`/`dateTo` params, and the `status`.
+
+You can also reproduce the raw upstream size directly, bypassing the client, to see the true
+payload:
+
+```bash
+curl -s -H "X-Proxy-Key: <key>" \
+  "http://lhv-token-proxy:8080/api/v1/accounts/<iban>/statement?dateFrom=2026-07-01&dateTo=2026-07-15" \
+  | wc -c
+```
 
 ## Refresh-token chain & recovery
 

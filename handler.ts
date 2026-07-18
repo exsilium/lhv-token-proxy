@@ -15,6 +15,7 @@ export type Deps = {
   clientId: string;
   persist: (key: string, refreshToken: string) => Promise<void>; // save rotated RT
   alert?: (message: string) => void; // optional ntfy hook (§9)
+  debug?: (event: string, fields: Record<string, unknown>) => void; // optional structured debug log
 };
 
 // --- pure: parse accounts.json text into a context map ----------------------
@@ -59,12 +60,20 @@ export async function refresh(key: string, ctx: Ctx, d: Deps): Promise<void> {
     throw new Error(`[${ctx.label}] refresh failed ${res.status}: ${await res.text()}`);
   }
   const j = await res.json();
+  const prevRt = ctx.refresh_token;
   ctx.accessToken = j.access_token;
   ctx.accessExp = d.now() + ((j.expires_in ?? 899) * 1000);
   ctx.lastRefreshAt = d.now(); // record the rotation time for the keep-alive sweep
 
+  const rotated = !!(j.refresh_token && j.refresh_token !== prevRt);
+  d.debug?.("token_refreshed", {
+    label: ctx.label,
+    expiresInSec: j.expires_in ?? 899,
+    rotated,
+  });
+
   // LHV ROTATES the refresh token — persist the new one or the next refresh fails.
-  if (j.refresh_token && j.refresh_token !== ctx.refresh_token) {
+  if (rotated) {
     ctx.refresh_token = j.refresh_token;
     try {
       await d.persist(key, j.refresh_token);
@@ -146,25 +155,65 @@ export async function handle(
   const key = resolveKey(req.headers);
   const ctx = key ? contexts.get(key) : undefined;
   if (!key || !ctx) {
+    d.debug?.("forbidden", {
+      method: req.method,
+      path: url.pathname,
+      hasKey: !!key,
+    });
     return new Response("forbidden: unknown or missing proxy key", { status: 403 });
   }
 
   try {
     await ensureToken(key, ctx, d);
   } catch (e) {
+    d.debug?.("upstream_auth_failed", { label: ctx.label, path: url.pathname, detail: String(e) });
     if (String(e).includes("invalid_grant")) {
       d.alert?.(`Refresh token expired for ${ctx.label}. Browser re-login + update accounts.json.`);
     }
     return Response.json({ error: "upstream_auth_failed", detail: String(e) }, { status: 502 });
   }
 
+  const startedAt = d.now();
+  d.debug?.("request", {
+    method: req.method,
+    path: url.pathname,
+    query: url.search || undefined,
+    label: ctx.label,
+  });
+
   const upstream = await d.fetch(d.apiBase + url.pathname + url.search, {
     method: req.method,
     headers: { "Authorization": `Bearer ${ctx.accessToken}`, "Accept": "application/json" },
     body: ["GET", "HEAD"].includes(req.method) ? undefined : await req.text(),
   });
+  const durationMs = d.now() - startedAt;
+  const contentType = upstream.headers.get("Content-Type") ?? "application/json";
+
+  // With debug on, buffer the upstream body so we can log the EXACT number of
+  // bytes the proxy returns. This is the definitive check that the proxy
+  // forwards the full payload — if the caller still sees a shorter body, the
+  // truncation is happening on the caller/tool side (e.g. an integration
+  // response-size cap), not here. Without debug we stream straight through
+  // (zero-copy, no buffering) exactly as before.
+  if (d.debug) {
+    const buf = await upstream.arrayBuffer();
+    d.debug("response", {
+      label: ctx.label,
+      path: url.pathname,
+      status: upstream.status,
+      contentType,
+      upstreamContentLength: upstream.headers.get("Content-Length") ?? undefined,
+      bytes: buf.byteLength,
+      durationMs,
+    });
+    return new Response(buf, {
+      status: upstream.status,
+      headers: { "Content-Type": contentType },
+    });
+  }
+
   return new Response(upstream.body, {
     status: upstream.status,
-    headers: { "Content-Type": upstream.headers.get("Content-Type") ?? "application/json" },
+    headers: { "Content-Type": contentType },
   });
 }

@@ -349,7 +349,34 @@ Deno.test("handle routes each key to its own context/token", async () => {
   assertEquals((calls[1].init!.headers as Record<string, string>)["Authorization"], "Bearer AT-B");
 });
 
-// ---- handle: method/path/query passthrough ---------------------------------
+// ---- handle: debug hook ----------------------------------------------------
+Deno.test("handle emits debug request/response events with body byte size", async () => {
+  const payload = JSON.stringify({ transactions: [{ id: 1 }, { id: 2 }] });
+  const upstream = new Response(payload, {
+    status: 200,
+    headers: { "Content-Type": "application/json" },
+  });
+  const { fn } = fakeFetch([upstream]);
+  const events: { event: string; fields: Record<string, unknown> }[] = [];
+  const contexts = new Map<string, Ctx>([
+    ["k", { refresh_token: "r", label: "P", accessToken: "AT", accessExp: FIXED_NOW + 300_000 }],
+  ]);
+  const d: Deps = { ...deps(fn), debug: (event, fields) => events.push({ event, fields }) };
+  const res = await handle(
+    new Request("http://x/api/v1/accounts/EE123/statement?dateFrom=2026-07-01&dateTo=2026-07-15", {
+      headers: { "X-Proxy-Key": "k" },
+    }),
+    contexts,
+    d,
+  );
+  assertEquals(res.status, 200);
+  // Body is forwarded intact even though we buffered it for logging.
+  assertEquals(await res.text(), payload);
+  const response = events.find((e) => e.event === "response");
+  assert(response, "expected a response debug event");
+  assertEquals(response!.fields.status, 200);
+  assertEquals(response!.fields.bytes, new TextEncoder().encode(payload).byteLength);
+});
 Deno.test("handle forwards method, path, query and status", async () => {
   const { fn, calls } = fakeFetch([new Response("{}", { status: 201 })]);
   const contexts = new Map<string, Ctx>([
