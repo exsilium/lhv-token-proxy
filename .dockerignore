@@ -1,0 +1,6 @@
+.env
+config/
+accounts.json
+.git
+*.log
+README.md
