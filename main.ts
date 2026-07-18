@@ -10,6 +10,13 @@ const NTFY_URL = Deno.env.get("NTFY_URL");
 // Proactively refresh an idle context this often so its rotating refresh token
 // never lapses (LHV expires an unused RT after ~30 days). 0 disables. Default 5 days.
 const KEEPALIVE_SEC = Number(Deno.env.get("KEEPALIVE_INTERVAL_SEC") ?? String(5 * 24 * 60 * 60));
+// Structured per-request debug logging to the container console. Enable with
+// DEBUG=1 (or LOG_LEVEL=debug) to see request/response/token lines — including
+// the exact upstream response byte size, which distinguishes proxy behaviour
+// from a caller-side response-size cap. Off by default (quiet console).
+const DEBUG = /^(1|true|yes|on|debug)$/i.test(
+  Deno.env.get("DEBUG") ?? Deno.env.get("LOG_LEVEL") ?? "",
+);
 
 // ---- account-context config -------------------------------------------------
 // accounts.json shape:
@@ -62,6 +69,16 @@ function alert(message: string): void {
   }).catch(() => {});
 }
 
+// ---- optional structured debug logger --------------------------------------
+// Emits one compact, greppable line per event. Never logs proxy keys, refresh
+// tokens or access tokens — only non-secret metadata (labels, paths, sizes).
+function debug(event: string, fields: Record<string, unknown>): void {
+  const parts = Object.entries(fields)
+    .filter(([, v]) => v !== undefined)
+    .map(([k, v]) => `${k}=${typeof v === "string" ? v : JSON.stringify(v)}`);
+  console.log(`${new Date().toISOString()} [debug] ${event} ${parts.join(" ")}`);
+}
+
 const deps: Deps = {
   fetch,
   now: Date.now,
@@ -70,9 +87,15 @@ const deps: Deps = {
   clientId: CLIENT_ID,
   persist,
   alert,
+  debug: DEBUG ? debug : undefined,
 };
 
 console.log(`lhv-token-proxy listening on :${PORT}`);
+console.log(
+  DEBUG
+    ? "debug logging ENABLED (per-request request/response/token lines)"
+    : "debug logging disabled (set DEBUG=1 to enable per-request logs)",
+);
 
 // ---- proactive keep-alive (see README: refresh-token chain) ----------------
 // Refresh each idle context on a long timer so the rotating RT chain never
