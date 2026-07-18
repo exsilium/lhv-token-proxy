@@ -1,0 +1,45 @@
+name: ci
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Deno
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.9.3
+
+      # 1. Formatting — style consistency
+      - name: Format check
+        run: deno fmt --check
+
+      # 2. Lint — catch common mistakes
+      - name: Lint
+        run: deno lint
+
+      # 3. Type check — main.ts + handler.ts must compile
+      - name: Type check
+        run: deno check main.ts handler.ts
+
+      # 4. Tests — hermetic: default no-permissions run proves zero network/fs/secret reliance
+      - name: Test
+        run: deno test --coverage=cov
+
+      # 5. Coverage report (informational)
+      - name: Coverage
+        run: deno coverage cov
+
+  docker-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Sanity: the image builds. No run, no secrets, no accounts.json baked in.
+      - name: Docker build
+        run: docker build -t lhv-token-proxy:ci .

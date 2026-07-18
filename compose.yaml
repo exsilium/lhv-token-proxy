@@ -1,0 +1,9 @@
+services:
+  lhv-token-proxy:
+    build: .
+    env_file: .env
+    volumes:
+      - ./config:/config # WRITABLE dir holding accounts.json (RT rotates → persisted)
+    ports:
+      - "127.0.0.1:8080:8080" # localhost only, for curl testing
+    restart: unless-stopped

@@ -1,0 +1,206 @@
+# lhv-token-proxy
+
+A small self-hosted service that sits between [Odysseus](https://odysseus.io) and the LHV Bank REST
+API (`https://api.lhv.ai`). It holds one long-lived **refresh token per account**, silently
+exchanges it for short-lived access tokens, and injects a fresh `Authorization: Bearer` on every
+upstream call — so your Odysseus integrations never expire mid-session.
+
+Designed to run as a service inside your existing Odysseus Docker Compose stack, reachable by other
+containers over the internal Docker network.
+
+Built on **Deno** using the native `Deno.serve` HTTP server (no web framework), so the whole proxy
+is a couple of small, dependency-light files that are trivially unit-tested.
+
+## Why this exists
+
+- LHV access tokens live ~15 minutes (`expires_in: 899`), so a direct Odysseus REST integration dies
+  every 15 minutes and needs a manual re-paste.
+- LHV **rotates the refresh token on every refresh** — a new `refresh_token` is returned each time.
+  The proxy **persists** the rotated token so the chain continues on its own.
+- Odysseus stores a stable, never-expiring **proxy key** you invent. The real refresh token lives
+  only in the proxy's config, so rotation is transparent to every integration.
+
+## How it works
+
+Each account context gets a **proxy key** — a long random string you invent (NOT the LHV token). The
+proxy holds a config map: `proxy_key → { refresh_token, label }`. On each request it reads the
+caller's key, looks up the matching context, and uses that context's refresh token to mint/serve an
+access token. Each context keeps its own cached access token + expiry and its own rotating refresh
+token, persisted back to `accounts.json` on every refresh.
+
+```
+Odysseus integration "LHV - Personal"  --X-Proxy-Key: key_AAA-->  ┐
+Odysseus integration "LHV - Business"  --X-Proxy-Key: key_BBB-->  ├─ proxy
+Odysseus integration "LHV - Family"    --X-Proxy-Key: key_CCC-->  ┘
+
+key_AAA → refresh_token_A → access_token_A ─┐
+key_BBB → refresh_token_B → access_token_B  ├──►  api.lhv.ai (per-context bearer)
+key_CCC → refresh_token_C → access_token_C ─┘
+```
+
+Odysseus can pass the key two interchangeable ways (both supported):
+
+1. `X-Proxy-Key: <key>` header (recommended).
+2. `Authorization: Bearer <key>` — if the integration UI only lets you set a bearer token. The proxy
+   treats the incoming bearer as a lookup key and replaces it with the real LHV access token before
+   forwarding upstream.
+
+## Repository layout
+
+```
+lhv-token-proxy/
+├─ main.ts                # thin wrapper: env, load/persist accounts, Deno.serve
+├─ handler.ts             # pure request-handling logic, split out for unit tests
+├─ main_test.ts           # deno test suite (no live tokens)
+├─ deno.json              # tasks + pinned imports + fmt/lint config
+├─ accounts.example.json  # sample account-context config (committed)
+├─ config/                # GIT-IGNORED dir holding your real, writable accounts.json
+│  └─ accounts.json       # your real config (GIT-IGNORED — holds rotating refresh tokens)
+├─ Dockerfile
+├─ compose.yaml           # standalone; or paste the service into your Odysseus stack
+├─ .env.example           # committed sample
+├─ .env                   # your real env (GIT-IGNORED)
+├─ .gitignore
+├─ .dockerignore
+├─ .github/workflows/ci.yml  # CI: fmt + lint + type-check + tests
+└─ README.md
+```
+
+Low-risk, non-secret settings (port, host names) live in `.env`; the **secret refresh tokens** live
+in `config/accounts.json`. Because LHV rotates the refresh token on every refresh, that file must be
+**writable** so the proxy can persist the new token. It is mounted as a writable directory
+(`./config` → `/config`) so the proxy can write atomically (temp file + rename).
+
+## Configuration
+
+### `config/accounts.json`
+
+Copy `accounts.example.json` to `config/accounts.json` and fill in the real refresh tokens:
+
+```bash
+mkdir -p config
+cp accounts.example.json config/accounts.json
+```
+
+The **top-level keys** are your invented proxy keys (what Odysseus sends). Generate strong ones,
+e.g. `openssl rand -hex 24`. The proxy overwrites each `refresh_token` in place as LHV rotates it —
+that's expected.
+
+### `.env`
+
+```bash
+cp .env.example .env
+```
+
+| Variable        | Default                            | Purpose                                                         |
+| --------------- | ---------------------------------- | --------------------------------------------------------------- |
+| `PORT`          | `8080`                             | Port the proxy listens on.                                      |
+| `LHV_AUTH_URL`  | `https://auth.lhv.ai/oauth2/token` | OAuth token endpoint.                                           |
+| `LHV_API_BASE`  | `https://api.lhv.ai`               | Upstream data host.                                             |
+| `LHV_CLIENT_ID` | `api-access`                       | Required `client_id` on the token call.                         |
+| `ACCOUNTS_PATH` | `/config/accounts.json`            | Path to the accounts config.                                    |
+| `NTFY_URL`      | _(empty)_                          | Optional [ntfy](https://ntfy.sh) topic URL for re-login alerts. |
+
+## Running
+
+### Local (Deno)
+
+```bash
+deno task dev
+```
+
+### Docker (standalone)
+
+```bash
+docker build -t lhv-token-proxy:local .
+docker compose up
+```
+
+The standalone `compose.yaml` publishes `127.0.0.1:8080` for local `curl` testing.
+
+### Inside the Odysseus stack (production)
+
+Paste the service into your existing Odysseus `docker-compose.yml` under `services:` and **drop the
+`ports:` block** — Odysseus reaches the proxy by service name over the internal network:
+
+```yaml
+lhv-token-proxy:
+  build: ./lhv-token-proxy
+  env_file: ./lhv-token-proxy/.env
+  volumes:
+    - ./lhv-token-proxy/config:/config
+  restart: unless-stopped
+  networks:
+    - default
+```
+
+The Odysseus app container then reaches it at `http://lhv-token-proxy:8080`. The proxy must be on
+the **same Docker network** as the container that runs `api_call`.
+
+## Wiring the Odysseus integrations
+
+For each LHV account, create one REST integration in Odysseus:
+
+| Field                        | Value                                                         |
+| ---------------------------- | ------------------------------------------------------------- |
+| Base URL                     | `http://lhv-token-proxy:8080`                                 |
+| Auth header                  | `X-Proxy-Key: <that account's key from accounts.json>`        |
+| (or) `Authorization: Bearer` | `<that account's key>` — if the UI only offers a bearer field |
+| Existing LHV bearer          | **remove it** — the proxy owns upstream auth now              |
+
+Then call endpoints exactly as before; path and query pass through untouched:
+
+```
+GET http://lhv-token-proxy:8080/api/v1/accounts
+GET http://lhv-token-proxy:8080/api/v1/accounts/{iban}/transactions?dateFrom=...&dateTo=...&page=0&size=100
+```
+
+## Endpoints
+
+- `GET /health` — unauthenticated; reports context labels and token freshness (no tokens, no keys).
+- Everything else — authenticated by proxy key, forwarded to `api.lhv.ai` with a fresh bearer.
+
+## Refresh-token chain & recovery
+
+Because LHV rotates the refresh token on every refresh, the proxy persists each new RT back to
+`accounts.json`. As long as the proxy refreshes at least once within a refresh token's lifetime, the
+chain continues on its own — no routine manual step.
+
+A browser re-login becomes necessary only when the chain breaks (proxy down longer than an RT's
+lifetime, an absolute session cap, or an otherwise invalidated RT). The proxy then returns
+`502 upstream_auth_failed` with `invalid_grant` for that account. Recovery:
+
+1. Log in to that account via the browser and copy the new `refresh_token`.
+2. Edit `config/accounts.json` → replace that context's `refresh_token`.
+3. Reload without downtime: `docker kill --signal=HUP lhv-token-proxy` (the SIGHUP handler re-reads
+   `accounts.json`). Or `docker compose restart lhv-token-proxy`.
+
+### Optional push alert
+
+Set `NTFY_URL` in `.env` to your topic URL; the proxy POSTs an alert there when it sees
+`invalid_grant` or when a token persist fails.
+
+## Development
+
+```bash
+deno task test    # hermetic: no network, no fs, no secrets
+deno task check   # fmt --check + lint + type-check + tests
+```
+
+The whole request/branching logic lives in `handler.ts` as pure-ish functions with injected `fetch`,
+`now()`, `persist()` and `alert()`, so tests use fakes and need no network, clock, or files. CI
+(`.github/workflows/ci.yml`) runs fmt, lint, type-check, tests, and a Docker build sanity check on
+every push/PR — with zero secrets and zero network access.
+
+## Security notes
+
+- `config/accounts.json` holds live, rotating refresh tokens — git-ignored; keep it `chmod 600` and
+  the `config/` dir owned/writable by the proxy user. Never commit it.
+- The mount is writable (required for RT rotation) — a deliberate trade-off. Keep the dir
+  permissions tight and the proxy internal.
+- The proxy is read-only scoped (`accounts:read transactions:read`) — a leak can read
+  balances/transactions but cannot move money.
+- `Deno.serve` binds `0.0.0.0` inside the container; isolation comes from publishing no host port in
+  production (or binding only `127.0.0.1` in local testing).
+- `/health` is unauthenticated by design and exposes only non-secret labels + token freshness.
+- Proxy keys are bearer-equivalent — treat them like passwords.
