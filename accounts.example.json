@@ -1,0 +1,10 @@
+{
+  "CHANGE_ME_personal_key": {
+    "refresh_token": "PASTE_PERSONAL_REFRESH_TOKEN_HERE",
+    "label": "Account A"
+  },
+  "CHANGE_ME_business_key": {
+    "refresh_token": "PASTE_BUSINESS_REFRESH_TOKEN_HERE",
+    "label": "Account B"
+  }
+}

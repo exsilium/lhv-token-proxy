@@ -1,0 +1,132 @@
+export type Ctx = {
+  refresh_token: string;
+  label: string;
+  accessToken?: string;
+  accessExp?: number;
+  refreshing?: Promise<void>; // in-flight de-dupe guard (see ensureToken)
+};
+
+export type Deps = {
+  fetch: typeof fetch; // injectable — fake it in tests
+  now: () => number; // injectable clock
+  authUrl: string;
+  apiBase: string;
+  clientId: string;
+  persist: (key: string, refreshToken: string) => Promise<void>; // save rotated RT
+  alert?: (message: string) => void; // optional ntfy hook (§9)
+};
+
+// --- pure: parse accounts.json text into a context map ----------------------
+export function parseAccounts(text: string): Map<string, Ctx> {
+  const raw = JSON.parse(text) as Record<string, { refresh_token: string; label?: string }>;
+  const m = new Map<string, Ctx>();
+  for (const [key, v] of Object.entries(raw)) {
+    if (!v?.refresh_token) throw new Error(`account '${key}' missing refresh_token`);
+    m.set(key, { refresh_token: v.refresh_token, label: v.label ?? key.slice(0, 6) });
+  }
+  return m;
+}
+
+// --- pure: resolve the proxy key from headers -------------------------------
+export function resolveKey(headers: Headers): string | undefined {
+  const x = headers.get("X-Proxy-Key");
+  if (x) return x;
+  const auth = headers.get("Authorization");
+  if (auth?.startsWith("Bearer ")) return auth.slice(7);
+  return undefined;
+}
+
+// --- pure: is the cached access token still good? (60s skew) ----------------
+export function tokenValid(ctx: Ctx, now: number): boolean {
+  return !!ctx.accessToken && now < (ctx.accessExp ?? 0) - 60_000;
+}
+
+// --- refresh + persist rotated RT (uses injected fetch/clock/persist) -------
+export async function refresh(key: string, ctx: Ctx, d: Deps): Promise<void> {
+  const body = new URLSearchParams({
+    grant_type: "refresh_token",
+    refresh_token: ctx.refresh_token,
+    client_id: d.clientId,
+  });
+  const res = await d.fetch(d.authUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body,
+  });
+  if (!res.ok) {
+    // 400 invalid_grant => this account's RT chain is broken; browser re-login required (§9).
+    throw new Error(`[${ctx.label}] refresh failed ${res.status}: ${await res.text()}`);
+  }
+  const j = await res.json();
+  ctx.accessToken = j.access_token;
+  ctx.accessExp = d.now() + ((j.expires_in ?? 899) * 1000);
+
+  // LHV ROTATES the refresh token — persist the new one or the next refresh fails.
+  if (j.refresh_token && j.refresh_token !== ctx.refresh_token) {
+    ctx.refresh_token = j.refresh_token;
+    try {
+      await d.persist(key, j.refresh_token);
+    } catch (e) {
+      // Keep serving with the in-memory RT, but surface it: a restart would otherwise fall
+      // back to the stale, now-invalid RT on disk.
+      console.error(`[${ctx.label}] failed to persist rotated refresh token: ${e}`);
+      d.alert?.(`Could not save rotated refresh token for ${ctx.label} — check disk/mount.`);
+    }
+  }
+}
+
+// --- ensure a valid token, de-duping concurrent refreshes -------------------
+export function ensureToken(key: string, ctx: Ctx, d: Deps): Promise<void> {
+  if (tokenValid(ctx, d.now())) return Promise.resolve();
+  if (ctx.refreshing) return ctx.refreshing; // a refresh is already running
+  ctx.refreshing = refresh(key, ctx, d).finally(() => {
+    ctx.refreshing = undefined;
+  });
+  return ctx.refreshing;
+}
+
+// --- the whole request handler, as a pure-ish function ----------------------
+export async function handle(
+  req: Request,
+  contexts: Map<string, Ctx>,
+  d: Deps,
+): Promise<Response> {
+  const url = new URL(req.url);
+  if (url.pathname === "/health") {
+    return Response.json({
+      ok: true,
+      contexts: [...contexts.values()].map((x) => ({
+        label: x.label,
+        hasToken: !!x.accessToken,
+        secondsToExpiry: x.accessExp
+          ? Math.max(0, Math.round((x.accessExp - d.now()) / 1000))
+          : null,
+      })),
+    });
+  }
+
+  const key = resolveKey(req.headers);
+  const ctx = key ? contexts.get(key) : undefined;
+  if (!key || !ctx) {
+    return new Response("forbidden: unknown or missing proxy key", { status: 403 });
+  }
+
+  try {
+    await ensureToken(key, ctx, d);
+  } catch (e) {
+    if (String(e).includes("invalid_grant")) {
+      d.alert?.(`Refresh token expired for ${ctx.label}. Browser re-login + update accounts.json.`);
+    }
+    return Response.json({ error: "upstream_auth_failed", detail: String(e) }, { status: 502 });
+  }
+
+  const upstream = await d.fetch(d.apiBase + url.pathname + url.search, {
+    method: req.method,
+    headers: { "Authorization": `Bearer ${ctx.accessToken}`, "Accept": "application/json" },
+    body: ["GET", "HEAD"].includes(req.method) ? undefined : await req.text(),
+  });
+  return new Response(upstream.body, {
+    status: upstream.status,
+    headers: { "Content-Type": upstream.headers.get("Content-Type") ?? "application/json" },
+  });
+}
