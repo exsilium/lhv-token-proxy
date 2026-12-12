@@ -132,6 +132,21 @@ export async function keepAliveSweep(
   }));
 }
 
+// --- pure: Content-Type to send upstream for a request body -----------------
+// Without an explicit header, fetch() labels a string body text/plain, which the
+// LHV API rejects with 415. Keep a specific caller type; when it is missing or
+// the generic text/plain default but the body is JSON, send application/json.
+export function upstreamContentType(incoming: string | null, body: string): string {
+  const type = incoming?.split(";")[0].trim().toLowerCase();
+  if (type && type !== "text/plain") return incoming!;
+  try {
+    JSON.parse(body);
+    return "application/json";
+  } catch {
+    return incoming ?? "application/json";
+  }
+}
+
 // --- the whole request handler, as a pure-ish function ----------------------
 export async function handle(
   req: Request,
@@ -181,10 +196,17 @@ export async function handle(
     label: ctx.label,
   });
 
+  const body = ["GET", "HEAD"].includes(req.method) ? undefined : await req.text();
+  const headers: Record<string, string> = {
+    "Authorization": `Bearer ${ctx.accessToken}`,
+    "Accept": "application/json",
+  };
+  if (body) headers["Content-Type"] = upstreamContentType(req.headers.get("Content-Type"), body);
+
   const upstream = await d.fetch(d.apiBase + url.pathname + url.search, {
     method: req.method,
-    headers: { "Authorization": `Bearer ${ctx.accessToken}`, "Accept": "application/json" },
-    body: ["GET", "HEAD"].includes(req.method) ? undefined : await req.text(),
+    headers,
+    body,
   });
   const durationMs = d.now() - startedAt;
   const contentType = upstream.headers.get("Content-Type") ?? "application/json";
