@@ -9,6 +9,7 @@ import {
   refresh,
   resolveKey,
   tokenValid,
+  upstreamContentType,
 } from "./handler.ts";
 
 // ---- test doubles ----------------------------------------------------------
@@ -398,4 +399,62 @@ Deno.test("handle forwards method, path, query and status", async () => {
     calls[0].url,
     "https://api.test/api/v1/accounts/EE123/transactions?dateFrom=2026-07-01&dateTo=2026-07-15",
   );
+});
+
+// ---- handle: request body Content-Type (LHV rejects text/plain with 415) ---
+function postWith(contentType: string | undefined, body: string) {
+  const headers: Record<string, string> = { "X-Proxy-Key": "k" };
+  if (contentType) headers["Content-Type"] = contentType;
+  return new Request("http://x/api/v1/accounts/EE1/intents/payments", {
+    method: "POST",
+    headers,
+    body,
+  });
+}
+
+const validCtx = () =>
+  new Map<string, Ctx>([
+    ["k", { refresh_token: "r", label: "P", accessToken: "AT", accessExp: FIXED_NOW + 300_000 }],
+  ]);
+
+for (
+  const [name, incoming] of [
+    ["missing", undefined],
+    ["text/plain default", "text/plain;charset=UTF-8"],
+    ["application/json", "application/json"],
+  ] as const
+) {
+  Deno.test(`handle POST forwards a JSON body as application/json (${name})`, async () => {
+    const { fn, calls } = fakeFetch([new Response("{}", { status: 201 })]);
+    const body = JSON.stringify({ creditorIban: "EE00", amount: "15.60" });
+    const res = await handle(postWith(incoming, body), validCtx(), deps(fn));
+    assertEquals(res.status, 201);
+    const sent = calls[0].init!;
+    assertEquals(sent.method, "POST");
+    assertEquals(sent.body, body);
+    assertEquals(
+      (sent.headers as Record<string, string>)["Content-Type"].split(";")[0],
+      "application/json",
+    );
+  });
+}
+
+Deno.test("handle GET sends no Content-Type and no body", async () => {
+  const { fn, calls } = fakeFetch([new Response("[]", { status: 200 })]);
+  await handle(
+    new Request("http://x/api/v1/accounts", { headers: { "X-Proxy-Key": "k" } }),
+    validCtx(),
+    deps(fn),
+  );
+  assertEquals(calls[0].init!.body, undefined);
+  assertEquals((calls[0].init!.headers as Record<string, string>)["Content-Type"], undefined);
+});
+
+Deno.test("upstreamContentType keeps a specific non-JSON caller type", () => {
+  assertEquals(
+    upstreamContentType("application/x-www-form-urlencoded", "a=1"),
+    "application/x-www-form-urlencoded",
+  );
+  assertEquals(upstreamContentType("text/plain", "not json"), "text/plain");
+  assertEquals(upstreamContentType(null, '{"a":1}'), "application/json");
 });
